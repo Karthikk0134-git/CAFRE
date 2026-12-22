@@ -7,6 +7,7 @@ Provides fine-grained step-by-step progress tracking for the frontend.
 """
 
 import os
+import re
 import sys
 import time
 import uuid
@@ -22,13 +23,16 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+DEFAULT_OUTPUT_DIR = os.environ.get("OUTPUT_DIR", os.path.join(PROJECT_ROOT, "output"))
+JOB_ID_PATTERN = re.compile(r"^[a-f0-9]{8}$")
+
 logger = logging.getLogger("cafre.pipeline_runner")
 
 # Existing CAFRE modules
 from CAFRE.BLOCK_2_SEMANTIC_RECOGNITION_ENGINE.semantic_engine import SemanticEngine
 from CAFRE.BLOCK_2_SEMANTIC_RECOGNITION_ENGINE.utils import load_dataset
 from CAFRE.BLOCK_3_CONTEXT_DETECTION_ENGINE.detector import ContextDetector
-from CAFRE.BLOCK_4_CONTEXT_KNOWLEDGE_ENGINE.leco_generator import CKEGenerator
+from CAFRE.BLOCK_4_CONTEXT_KNOWLEDGE_ENGINE.leco_generator import CKEGenerator, OllamaUnavailableError
 from CAFRE.BLOCK_5_DYNAMIC_INVESTIGATION_PLANNER.planner import InvestigationPlanner
 from CAFRE.BLOCK_6_FAIRNESS_EVIDENCE_EXTRACTOR.mpem import FairnessEvidenceExtractor
 from CAFRE.BLOCK_6_FAIRNESS_EVIDENCE_EXTRACTOR.ref import RegisteredFairnessEvidences
@@ -118,37 +122,101 @@ class PipelineRunner:
             if cls._instance is None:
                 cls._instance = super(PipelineRunner, cls).__new__(cls)
                 cls._instance.jobs = {}
+                cls._instance._jobs_lock = threading.Lock()
                 cls._instance._detector = None
+                cls._instance._detector_lock = threading.Lock()
+                cls._instance.output_dir = os.environ.get("OUTPUT_DIR", DEFAULT_OUTPUT_DIR)
+                os.makedirs(cls._instance.output_dir, exist_ok=True)
             return cls._instance
 
+    def _get_output_dir(self) -> str:
+        out_dir = os.environ.get("OUTPUT_DIR", self.output_dir)
+        os.makedirs(out_dir, exist_ok=True)
+        return out_dir
+
     def _get_context_detector(self) -> ContextDetector:
-        """Cached ContextDetector instance with graceful fallback."""
+        """Thread-safe cached ContextDetector instance with graceful fallback."""
         if self._detector is None:
-            try:
-                self._detector = ContextDetector()
-            except Exception as e:
-                logger.warning(f"Failed to load standard ContextDetector: {e}. Using fallback detector.")
-                # Fallback implementation if SentenceTransformer cannot load
-                class FallbackContextDetector:
-                    DOMAIN_ANCHORS = ContextDetector.DOMAIN_ANCHORS
-                    def detect_context(self, metadata):
-                        cols = [str(c).lower() for c in metadata.get("columns", [])]
-                        col_str = " ".join(cols)
-                        scores = {}
-                        for domain, keywords in self.DOMAIN_ANCHORS.items():
-                            kw_list = [k.strip() for k in keywords.split(",")]
-                            match_count = sum(1 for kw in kw_list if kw in col_str)
-                            scores[domain] = match_count / max(len(kw_list), 1)
-                        best_domain = max(scores, key=scores.get)
-                        conf = max(0.4, min(scores[best_domain] * 2.0, 0.95)) if scores[best_domain] > 0 else 0.5
-                        return (best_domain, conf) if scores[best_domain] > 0 else ("Hiring", 0.6)
-                self._detector = FallbackContextDetector()
+            with self._detector_lock:
+                if self._detector is None:
+                    try:
+                        self._detector = ContextDetector()
+                    except Exception as e:
+                        logger.warning(f"Failed to load standard ContextDetector: {e}. Using keyword fallback detector.")
+                        # Fallback implementation if SentenceTransformer cannot load
+                        class FallbackContextDetector:
+                            DOMAIN_ANCHORS = ContextDetector.DOMAIN_ANCHORS
+                            def detect_context(self, metadata):
+                                cols = [str(c).lower() for c in metadata.get("columns", [])]
+                                col_str = " ".join(cols)
+                                scores = {}
+                                for domain, keywords in self.DOMAIN_ANCHORS.items():
+                                    kw_list = [k.strip() for k in keywords.split(",")]
+                                    match_count = sum(1 for kw in kw_list if kw in col_str)
+                                    scores[domain] = match_count / max(len(kw_list), 1)
+                                best_domain = max(scores, key=scores.get)
+                                conf = max(0.4, min(scores[best_domain] * 2.0, 0.95)) if scores[best_domain] > 0 else 0.5
+                                return (best_domain, conf) if scores[best_domain] > 0 else ("Hiring", 0.6)
+                        self._detector = FallbackContextDetector()
         return self._detector
+
+    def preload_models(self) -> None:
+        """Optionally warms up the embedding model once at service startup."""
+        self._get_context_detector()
+
+    def _persist_job(self, job: JobState) -> None:
+        """Persists job status and completed results to disk so restarts on persistent disks keep reports accessible."""
+        try:
+            job_dir = os.path.join(self._get_output_dir(), job.job_id)
+            os.makedirs(job_dir, exist_ok=True)
+            state_path = os.path.join(job_dir, "job_state.json")
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(sanitize_for_json(job.to_dict()), f, indent=2)
+            if job.results is not None:
+                results_path = os.path.join(job_dir, "results.json")
+                with open(results_path, "w", encoding="utf-8") as f:
+                    json.dump(sanitize_for_json(job.results), f, indent=2)
+        except Exception as e:
+            logger.warning(f"Failed to persist job '{job.job_id}' metadata: {e}")
+
+    def _load_job_from_disk(self, job_id: str) -> Optional[JobState]:
+        """Restores a previously completed/failed job from disk if not in memory."""
+        if not JOB_ID_PATTERN.match(job_id):
+            return None
+        job_dir = os.path.join(self._get_output_dir(), job_id)
+        state_path = os.path.join(job_dir, "job_state.json")
+        if not os.path.isfile(state_path):
+            return None
+        try:
+            with open(state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            job = JobState(
+                job_id=state["job_id"],
+                dataset_name=state.get("dataset_name", "dataset.csv"),
+                dataset_path=""
+            )
+            job.status = state.get("status", "failed")
+            job.current_step = state.get("current_step", 0)
+            job.total_steps = state.get("total_steps", 11)
+            job.current_step_name = state.get("current_step_name", "Unknown")
+            job.percent = state.get("percent", 0)
+            job.logs = state.get("logs", [])
+            job.error = state.get("error")
+            job.elapsed = state.get("elapsed", 0.0)
+            results_path = os.path.join(job_dir, "results.json")
+            if os.path.isfile(results_path):
+                with open(results_path, "r", encoding="utf-8") as f:
+                    job.results = json.load(f)
+            return job
+        except Exception as e:
+            logger.warning(f"Could not restore job '{job_id}' from disk: {e}")
+            return None
 
     def start_job(self, dataset_path: str, dataset_name: str, target_col: Optional[str] = None, domain_override: Optional[str] = None) -> str:
         job_id = str(uuid.uuid4())[:8]
         job = JobState(job_id=job_id, dataset_name=dataset_name, dataset_path=dataset_path)
-        self.jobs[job_id] = job
+        with self._jobs_lock:
+            self.jobs[job_id] = job
 
         thread = threading.Thread(
             target=self._execute_pipeline,
@@ -159,7 +227,17 @@ class PipelineRunner:
         return job_id
 
     def get_job(self, job_id: str) -> Optional[JobState]:
-        return self.jobs.get(job_id)
+        if not JOB_ID_PATTERN.match(job_id):
+            return None
+        with self._jobs_lock:
+            job = self.jobs.get(job_id)
+        if job is not None:
+            return job
+        restored = self._load_job_from_disk(job_id)
+        if restored is not None:
+            with self._jobs_lock:
+                self.jobs[job_id] = restored
+        return restored
 
     def _execute_pipeline(self, job: JobState, target_col_override: Optional[str] = None, domain_override: Optional[str] = None):
         job.status = "running"
@@ -241,11 +319,22 @@ class PipelineRunner:
             # -------------------------------------------------------------------
             job.update_step(4, "Context Knowledge Engine (CKE)", "Loading domain fairness rules, protected classes & proxy maps")
             cke = CKEGenerator()
+            ontology_was_cached = os.path.exists(cke._get_cache_path(detected_domain))
+            ontology_source = "cached_ontology" if ontology_was_cached else "ollama_llm"
             try:
                 cke_ontology = cke.get_ontology(detected_domain)
-            except Exception as e:
-                logger.warning(f"CKE get_ontology failed: {e}. Falling back to default ontology.")
+                if not cke_ontology:
+                    ontology_source = "builtin_fallback_empty"
+            except OllamaUnavailableError as e:
+                logger.warning(f"Ollama unavailable during CKE generation: {e}. Using built-in domain rules.")
+                job.add_log(f"Notice: Live Ollama ontology generation unavailable ({e}). Using built-in rules for '{detected_domain}'.")
                 cke_ontology = None
+                ontology_source = "builtin_fallback_ollama_unavailable"
+            except Exception as e:
+                logger.warning(f"CKE get_ontology failed: {e}. Using built-in domain rules.")
+                job.add_log(f"Notice: CKE dynamic ontology failed ({e}). Using built-in rules for '{detected_domain}'.")
+                cke_ontology = None
+                ontology_source = "builtin_fallback_error"
 
             if not cke_ontology:
                 # Built-in fallbacks matching CAFRE knowledge
@@ -368,7 +457,7 @@ class PipelineRunner:
             # Step 10 — FERC Explainability Engine
             # -------------------------------------------------------------------
             job.update_step(10, "FERC Explainability Engine", "Generating full audit report, Markdown trace & JSON evidence graph")
-            output_dir = os.path.join(PROJECT_ROOT, "output", job.job_id)
+            output_dir = os.path.join(self._get_output_dir(), job.job_id)
             os.makedirs(output_dir, exist_ok=True)
 
             ferc = FERCExplainabilityEngine(
@@ -453,7 +542,8 @@ class PipelineRunner:
                 "semantics": semantic_roles_summary,
                 "context": {
                     "domain": detected_domain,
-                    "confidence": round(float(domain_confidence), 2)
+                    "confidence": round(float(domain_confidence), 2),
+                    "ontology_source": ontology_source
                 },
                 "ontology": cke_ontology,
                 "investigation_plan": {
@@ -488,6 +578,7 @@ class PipelineRunner:
                     "execution_time_seconds": job.elapsed
                 }
             })
+            self._persist_job(job)
 
         except Exception as e:
             job.status = "failed"
@@ -495,3 +586,4 @@ class PipelineRunner:
             job.elapsed = round(time.time() - job.start_time, 2)
             job.add_log(f"ERROR: Pipeline execution failed: {e}")
             logger.exception("Pipeline execution error")
+            self._persist_job(job)

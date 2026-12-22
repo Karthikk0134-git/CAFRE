@@ -27,7 +27,7 @@ class FairnessEvidenceExtractor:
     def _encode_dataset(self, df: pd.DataFrame) -> pd.DataFrame:
         """Encodes categorical columns for statistical processing."""
         encoded_df = df.copy()
-        for col in encoded_df.select_dtypes(include=['str', 'category', 'object']).columns:
+        for col in encoded_df.select_dtypes(include=['object', 'category', 'string']).columns:
             encoded_df[col] = LabelEncoder().fit_transform(encoded_df[col].astype(str))
         return encoded_df
 

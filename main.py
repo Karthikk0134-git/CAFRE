@@ -25,7 +25,7 @@ Usage:
 """
 
 import sys
-if sys.stdout.encoding.lower() != 'utf-8':
+if hasattr(sys.stdout, "reconfigure") and sys.stdout.encoding and sys.stdout.encoding.lower() != 'utf-8':
     sys.stdout.reconfigure(encoding='utf-8')
 import os
 import time
@@ -57,7 +57,7 @@ sys.path.insert(0, PROJECT_ROOT)
 import pandas as pd
 
 # BLOCK-2: Semantic Recognition Engine
-SRE_PATH = os.path.join(PROJECT_ROOT, "CAFRE", "BLOCK-2_SEMANTIC_RECOGNITION_ENGINE")
+SRE_PATH = os.path.join(PROJECT_ROOT, "CAFRE", "BLOCK_2_SEMANTIC_RECOGNITION_ENGINE")
 sys.path.insert(0, SRE_PATH)
 from CAFRE.BLOCK_2_SEMANTIC_RECOGNITION_ENGINE.semantic_engine import SemanticEngine
 from CAFRE.BLOCK_2_SEMANTIC_RECOGNITION_ENGINE.utils import load_dataset
@@ -87,6 +87,9 @@ from CAFRE.BLOCK_9_FERC_EXPLAINABILITY_ENGINE.ferc import FERCExplainabilityEngi
 # BLOCK-10: Bias Mitigation Engine
 from CAFRE.BLOCK_10_BIAS_MITIGATION_ENGINE.engine import BiasMitigationEngine
 
+# Expose FastAPI ASGI application for `uvicorn main:app --host 0.0.0.0 --port $PORT`
+from api.app import app  # noqa: E402, F401
+
 
 def print_section(title: str, width: int = 70):
     print("\n" + "=" * width)
@@ -99,7 +102,9 @@ def print_step(step_num: int, total_steps: int, label: str):
     print("-" * 60)
 
 
-def run_pipeline(dataset_path: str, output_dir: str = "output"):
+def run_pipeline(dataset_path: str, output_dir: str = None):
+    if output_dir is None:
+        output_dir = os.environ.get("OUTPUT_DIR", os.path.join(PROJECT_ROOT, "output"))
     print_section("CAFRE — Context-Aware Fairness Reasoning Engine", width=70)
     print("  Domain-Aware AI Bias Detection & Explainability Framework")
     print("=" * 70)

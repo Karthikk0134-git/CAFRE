@@ -1,11 +1,39 @@
 import json
 import os
+import shutil
 import logging
 from typing import Dict, List, Optional
 from pydantic import BaseModel, Field, ValidationError
-import ollama
+
+try:
+    import ollama
+except ImportError:
+    ollama = None  # type: ignore
 
 logger = logging.getLogger(__name__)
+
+
+class OllamaUnavailableError(RuntimeError):
+    """Raised when Ollama LLM ontology generation is disabled, missing, or unreachable."""
+
+
+def _is_ollama_enabled() -> bool:
+    raw = os.environ.get("OLLAMA_ENABLED", "true").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def get_ollama_status() -> Dict[str, object]:
+    """Reports Ollama configuration status without performing a blocking network request."""
+    enabled = _is_ollama_enabled()
+    host = os.environ.get("OLLAMA_HOST", "").strip()
+    model = os.environ.get("OLLAMA_MODEL", "llama3.1").strip() or "llama3.1"
+    return {
+        "enabled": enabled,
+        "client_installed": ollama is not None,
+        "host_configured": bool(host),
+        "model": model,
+    }
+
 
 # Pydantic Schema for Ontology Validation
 class CKEOntology(BaseModel):
@@ -14,22 +42,40 @@ class CKEOntology(BaseModel):
     historical_biases: List[str] = Field(..., description="Examples of historical bias risks in this domain.")
     known_proxies: Dict[str, List[str]] = Field(..., description="Mapping of protected attributes to common proxy variables.")
 
+
 class CKEGenerator:
     """
     Context Knowledge Engine (CKE) Generator.
-    Autonomously generates and caches domain-specific fairness rules using a local LLM.
+    Autonomously generates and caches domain-specific fairness rules using a configurable Ollama LLM.
+    Uses bundled/cached JSON ontologies whenever available.
     """
-    def __init__(self, cache_dir: str = None, model_name: str = 'llama3.1'):
-        self.model_name = model_name
-        
+    def __init__(self, cache_dir: str = None, model_name: str = None):
+        self.model_name = model_name or os.environ.get("OLLAMA_MODEL", "llama3.1").strip() or "llama3.1"
+        self.ollama_host = os.environ.get("OLLAMA_HOST", "").strip() or None
+        self.ollama_enabled = _is_ollama_enabled()
+
+        base_dir = os.path.dirname(os.path.abspath(__file__))
+        bundled_dir = os.path.join(base_dir, 'ontologies')
+
         if cache_dir is None:
-            # Default cache dir is CAFRE/knowledge/ontologies/
-            base_dir = os.path.dirname(os.path.abspath(__file__))
-            self.cache_dir = os.path.join(base_dir, 'ontologies')
+            env_cache_dir = os.environ.get("CKE_CACHE_DIR", "").strip()
+            self.cache_dir = env_cache_dir if env_cache_dir else bundled_dir
         else:
             self.cache_dir = cache_dir
-            
+
         os.makedirs(self.cache_dir, exist_ok=True)
+
+        # If using an external persistent cache dir, seed bundled ontologies that are not yet present
+        if os.path.abspath(self.cache_dir) != os.path.abspath(bundled_dir) and os.path.isdir(bundled_dir):
+            for fname in os.listdir(bundled_dir):
+                if fname.endswith("_ontology.json"):
+                    src = os.path.join(bundled_dir, fname)
+                    dst = os.path.join(self.cache_dir, fname)
+                    if not os.path.exists(dst):
+                        try:
+                            shutil.copy2(src, dst)
+                        except OSError as exc:
+                            logger.warning(f"Could not seed ontology '{fname}' into '{self.cache_dir}': {exc}")
 
     def _get_cache_path(self, domain: str) -> str:
         safe_domain = domain.lower().replace(" ", "_").replace("/", "_")
@@ -51,10 +97,20 @@ class CKEGenerator:
 
     def _generate_ontology_with_llm(self, domain: str) -> Dict:
         """
-        Invokes local LLM deterministically to generate the domain ontology.
+        Invokes Ollama LLM deterministically to generate the domain ontology.
+        Raises OllamaUnavailableError if Ollama is disabled, missing, or unreachable.
         """
+        if not self.ollama_enabled:
+            raise OllamaUnavailableError(
+                f"Ollama is disabled (OLLAMA_ENABLED=false); cannot dynamically generate ontology for domain '{domain}'."
+            )
+        if ollama is None:
+            raise OllamaUnavailableError(
+                "The 'ollama' Python package is not installed; dynamic ontology generation is unavailable."
+            )
+
         logger.info(f"Generating new CKE ontology for domain: {domain} using {self.model_name}")
-        
+
         prompt = f"""
 You are an expert AI fairness researcher and legal compliance auditor.
 Your task is to generate a comprehensive fairness ontology for the domain: "{domain}".
@@ -69,14 +125,20 @@ You MUST output ONLY a valid JSON object matching exactly this schema:
 }}
 Output nothing else. No markdown formatting, no explanations. Just raw JSON.
 """
-        response = ollama.chat(
-            model=self.model_name,
-            messages=[{'role': 'user', 'content': prompt}],
-            options={
-                'temperature': 0.0,
-                'seed': 42 # Ensure deterministic output
-            }
-        )
+        try:
+            client = ollama.Client(host=self.ollama_host) if self.ollama_host else ollama
+            response = client.chat(
+                model=self.model_name,
+                messages=[{'role': 'user', 'content': prompt}],
+                options={
+                    'temperature': 0.0,
+                    'seed': 42  # Ensure deterministic output
+                }
+            )
+        except Exception as e:
+            raise OllamaUnavailableError(
+                f"Ollama server unreachable or failed for domain '{domain}': {e}"
+            ) from e
         
         content = response.get('message', {}).get('content', '')
         

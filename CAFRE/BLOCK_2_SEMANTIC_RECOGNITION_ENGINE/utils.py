@@ -2,7 +2,6 @@
 utils.py — Shared Utilities for SRE
 ====================================
 """
-import sys
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -13,8 +12,7 @@ def load_dataset(path: str) -> pd.DataFrame:
         df.columns = df.columns.str.strip()
         return df
     except Exception as e:
-        print(f"[ERROR] Failed to load dataset: {e}")
-        sys.exit(1)
+        raise RuntimeError(f"Failed to load dataset '{path}': {e}") from e
 
 def detect_column_dtype(series: pd.Series) -> str:
     cleaned = series.dropna()

@@ -41,7 +41,10 @@ class ColumnSemantics:
 
 class SemanticEngine:
     def __init__(self, kb_path: str = "knowledge.json"):
-        self.kb_path = os.path.join(os.path.dirname(__file__), kb_path)
+        if os.path.isabs(kb_path):
+            self.kb_path = kb_path
+        else:
+            self.kb_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), kb_path)
         self.concepts: List[SemanticConcept] = []
         self._load_knowledge_base()
 

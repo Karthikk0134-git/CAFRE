@@ -3,8 +3,8 @@
  * Centralized fetch module for communicating with the FastAPI backend.
  */
 
-const API_BASE = (window.location.protocol.startsWith('http') && window.location.port === '8000') 
-  ? window.location.origin 
+const API_BASE = window.location.protocol.startsWith('http')
+  ? window.location.origin
   : 'http://127.0.0.1:8000';
 
 const CAFRE_API = {
@@ -92,7 +92,7 @@ const CAFRE_API = {
    * Get real-time status of a pipeline job
    */
   async getJobStatus(jobId) {
-    const res = await fetch(`${API_BASE}/api/pipeline/status/${jobId}`);
+    const res = await fetch(`${API_BASE}/api/pipeline/status/${encodeURIComponent(jobId)}`);
     if (!res.ok) throw new Error(`Failed to get status for job ${jobId}`);
     return await res.json();
   },
@@ -101,7 +101,7 @@ const CAFRE_API = {
    * Get full results of a completed pipeline job
    */
   async getJobResults(jobId) {
-    const res = await fetch(`${API_BASE}/api/pipeline/results/${jobId}`);
+    const res = await fetch(`${API_BASE}/api/pipeline/results/${encodeURIComponent(jobId)}`);
     if (!res.ok) {
       const err = await res.json().catch(() => ({ detail: res.statusText }));
       throw new Error(err.detail || "Failed to fetch results");
@@ -113,7 +113,7 @@ const CAFRE_API = {
    * Get download URL for generated report
    */
   getReportDownloadUrl(jobId, format = "markdown") {
-    return `${API_BASE}/api/reports/${jobId}/download?format=${format}`;
+    return `${API_BASE}/api/reports/${encodeURIComponent(jobId)}/download?format=${encodeURIComponent(format)}`;
   }
 };
 

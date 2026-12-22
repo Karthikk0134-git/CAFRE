@@ -192,10 +192,10 @@ function setupDownloadHandlers() {
     btnMd.addEventListener('click', () => {
       if (!currentResults) return;
       const jobId = currentResults.job_id || CAFRE_UI.getActiveJobId();
-      if (jobId) {
+      if (jobId && /^[a-f0-9]{8}$/.test(jobId)) {
         window.location.href = CAFRE_API.getReportDownloadUrl(jobId, 'markdown');
       } else {
-        // Fallback blob download
+        // Fallback blob download for in-memory benchmark preview
         const md = (currentResults.reports && currentResults.reports.markdown_content) || '';
         downloadBlob(md, 'cafre_fairness_report.md', 'text/markdown');
       }

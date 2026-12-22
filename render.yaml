@@ -3,32 +3,29 @@ services:
     name: cafre
     runtime: python
     branch: main
-    # NOTE: PyTorch + sentence-transformers + scikit-learn typically require 512MB+ RAM
-    # and Render Persistent Disk requires a paid plan (starter or higher; standard recommended for large datasets).
-    plan: starter
-    autoDeploy: true
+    # Free tier uses ephemeral storage (/tmp/cafre_data) and 512MB RAM.
+    # For persistent storage across restarts and heavier datasets, upgrade to starter+ with a Persistent Disk.
+    plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
-    disk:
-      name: cafre-data
-      mountPath: /var/data
-      sizeGB: 2
     envVars:
       - key: PYTHON_VERSION
         value: 3.12.8
       - key: WEB_CONCURRENCY
         value: "1"
+      - key: PIP_NO_CACHE_DIR
+        value: "1"
       - key: UPLOAD_DIR
-        value: /var/data/uploads
+        value: /tmp/cafre_data/uploads
       - key: OUTPUT_DIR
-        value: /var/data/output
+        value: /tmp/cafre_data/output
       - key: CKE_CACHE_DIR
-        value: /var/data/ontologies
+        value: /tmp/cafre_data/ontologies
       - key: HF_HOME
-        value: /var/data/hf_cache
+        value: /tmp/cafre_data/hf_cache
       - key: SENTENCE_TRANSFORMERS_HOME
-        value: /var/data/hf_cache
+        value: /tmp/cafre_data/hf_cache
       - key: HF_HUB_DISABLE_PROGRESS_BARS
         value: "1"
       - key: TQDM_DISABLE
@@ -39,8 +36,6 @@ services:
         value: "false"
       - key: OLLAMA_MODEL
         value: llama3.1
-      - key: OLLAMA_HOST
-        sync: false
       - key: CORS_ORIGINS
         value: "*"
       - key: MAX_UPLOAD_MB

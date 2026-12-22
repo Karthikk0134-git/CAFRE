@@ -4,7 +4,9 @@ services:
     runtime: python
     branch: main
     # Free tier uses ephemeral storage (/tmp/cafre_data) and 512MB RAM.
-    # For persistent storage across restarts and heavier datasets, upgrade to starter+ with a Persistent Disk.
+    # Because PyTorch + sentence-transformers alone use ~566MB RSS, Free tier uses
+    # CONTEXT_DETECTOR_MODE=lexical (scikit-learn TF-IDF + keyword similarity).
+    # Upgrade to Render Standard (2GB RAM) and set CONTEXT_DETECTOR_MODE=embedding for all-MiniLM-L6-v2.
     plan: free
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
@@ -16,6 +18,14 @@ services:
         value: "1"
       - key: PIP_NO_CACHE_DIR
         value: "1"
+      - key: CAFRE_N_JOBS
+        value: "1"
+      - key: OMP_NUM_THREADS
+        value: "1"
+      - key: OPENBLAS_NUM_THREADS
+        value: "1"
+      - key: CONTEXT_DETECTOR_MODE
+        value: lexical
       - key: UPLOAD_DIR
         value: /tmp/cafre_data/uploads
       - key: OUTPUT_DIR

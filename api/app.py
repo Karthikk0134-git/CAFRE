@@ -143,6 +143,7 @@ async def health_check():
         "service": "CAFRE (Context-Aware Fairness Reasoning Engine)",
         "version": "1.0.0",
         "sample_datasets_available": sample_count,
+        "context_detector_mode": os.environ.get("CONTEXT_DETECTOR_MODE", "embedding").strip().lower(),
         "ollama": get_ollama_status(),
     }
 

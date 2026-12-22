@@ -139,25 +139,12 @@ class PipelineRunner:
         if self._detector is None:
             with self._detector_lock:
                 if self._detector is None:
+                    requested_mode = os.environ.get("CONTEXT_DETECTOR_MODE", "embedding").strip().lower()
                     try:
-                        self._detector = ContextDetector()
+                        self._detector = ContextDetector(mode=requested_mode)
                     except Exception as e:
-                        logger.warning(f"Failed to load standard ContextDetector: {e}. Using keyword fallback detector.")
-                        # Fallback implementation if SentenceTransformer cannot load
-                        class FallbackContextDetector:
-                            DOMAIN_ANCHORS = ContextDetector.DOMAIN_ANCHORS
-                            def detect_context(self, metadata):
-                                cols = [str(c).lower() for c in metadata.get("columns", [])]
-                                col_str = " ".join(cols)
-                                scores = {}
-                                for domain, keywords in self.DOMAIN_ANCHORS.items():
-                                    kw_list = [k.strip() for k in keywords.split(",")]
-                                    match_count = sum(1 for kw in kw_list if kw in col_str)
-                                    scores[domain] = match_count / max(len(kw_list), 1)
-                                best_domain = max(scores, key=scores.get)
-                                conf = max(0.4, min(scores[best_domain] * 2.0, 0.95)) if scores[best_domain] > 0 else 0.5
-                                return (best_domain, conf) if scores[best_domain] > 0 else ("Hiring", 0.6)
-                        self._detector = FallbackContextDetector()
+                        logger.warning(f"Failed to load ContextDetector in '{requested_mode}' mode: {e}. Falling back to TF-IDF lexical mode.")
+                        self._detector = ContextDetector(mode="lexical")
         return self._detector
 
     def preload_models(self) -> None:
@@ -291,15 +278,17 @@ class PipelineRunner:
             # Step 3 — Context Detection Engine (CDE)
             # -------------------------------------------------------------------
             job.update_step(3, "Context Detection Engine (CDE)", "Identifying domain context and regulatory framework")
+            detection_method = "manual_override"
             if domain_override and domain_override.strip() and domain_override.lower() != "auto":
                 detected_domain = domain_override.strip()
                 domain_confidence = 1.0
                 job.add_log(f"Domain context manually set to: {detected_domain}")
             else:
                 detector = self._get_context_detector()
+                detection_method = "sentence_transformer" if getattr(detector, "mode", "embedding") == "embedding" else "tfidf_lexical"
                 dataset_metadata = {"columns": col_names}
                 detected_domain, domain_confidence = detector.detect_context(dataset_metadata)
-                if detected_domain == "Unknown" or domain_confidence < 0.15:
+                if detected_domain == "Unknown" or (detection_method == "sentence_transformer" and domain_confidence < 0.15):
                     # Heuristic default based on column names
                     col_str = " ".join([c.lower() for c in col_names])
                     if any(k in col_str for k in ["loan", "credit", "risk", "income", "borrower"]):
@@ -312,7 +301,7 @@ class PipelineRunner:
                         detected_domain, domain_confidence = "Education", 0.80
                     else:
                         detected_domain, domain_confidence = "Hiring", 0.60
-                job.add_log(f"Detected Domain: {detected_domain} ({domain_confidence:.1%} confidence)")
+                job.add_log(f"Detected Domain: {detected_domain} ({domain_confidence:.1%} confidence, method={detection_method})")
 
             # -------------------------------------------------------------------
             # Step 4 — Context Knowledge Engine (CKE)
@@ -543,6 +532,7 @@ class PipelineRunner:
                 "context": {
                     "domain": detected_domain,
                     "confidence": round(float(domain_confidence), 2),
+                    "detection_method": detection_method,
                     "ontology_source": ontology_source
                 },
                 "ontology": cke_ontology,

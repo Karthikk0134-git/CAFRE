@@ -1,3 +1,4 @@
+import os
 import logging
 import numpy as np
 import pandas as pd
@@ -42,16 +43,17 @@ class FairnessEvidenceExtractor:
     def _train_model_if_needed(self, X: pd.DataFrame, y: pd.Series):
         if not self.model_trained:
             logger.info("Training baseline model for predictive impact calculations...")
+            n_jobs = int(os.environ.get("CAFRE_N_JOBS", "-1"))
             if pd.api.types.is_numeric_dtype(y) and y.nunique() > 20:
-                self.model = RandomForestRegressor(random_state=42, n_jobs=-1, max_depth=10)
+                self.model = RandomForestRegressor(random_state=42, n_jobs=n_jobs, max_depth=10)
             else:
-                self.model = RandomForestClassifier(random_state=42, n_jobs=-1, max_depth=10)
-                
+                self.model = RandomForestClassifier(random_state=42, n_jobs=n_jobs, max_depth=10)
+
             self.model.fit(X, y)
             self.model_trained = True
-            
+
             # Compute permutation importances once for all features to optimize compute
-            result = permutation_importance(self.model, X, y, n_repeats=3, random_state=42, n_jobs=-1)
+            result = permutation_importance(self.model, X, y, n_repeats=3, random_state=42, n_jobs=n_jobs)
             self.permutation_importances = {col: imp for col, imp in zip(X.columns, result.importances_mean)}
 
     def _compute_predictive_impact(self, feature_name: str, X: pd.DataFrame) -> float:
